@@ -106,6 +106,7 @@ logger = logging.getLogger(__name__)
 # PLACEHOLDER: Extension template (do not remove this comment)
 # Import extensions to set up environment tasks
 import get_up_isaaclab.tasks  # noqa: F401
+from get_up_isaaclab.tasks.get_up_manager.agents import morphosymm_cfg
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -123,6 +124,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
     agent_cfg.max_iterations = (
         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
+    )
+    # The equivariant networks are symmetric by construction: no RSL-RL mirror augmentation on top of them
+    agent_cfg.algorithm.symmetry_cfg = None
+    # Observation and action layout of the equivariant networks, built from the env cfg
+    agent_cfg.morphologycal_symmetries_cfg = morphosymm_cfg.build_morphologycal_symmetries_cfg(
+        env_cfg, agent_cfg.morphologycal_symmetries_cfg
     )
 
     # set the environment seed

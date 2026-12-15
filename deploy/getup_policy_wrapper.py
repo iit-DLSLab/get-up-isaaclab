@@ -1,4 +1,7 @@
 # Description: Wrapper of the getup policy
+#
+# The policy is trained with the manager-based env (tasks/get_up_manager): the settings are read from the
+# env.yaml of the training run (config.training_env).
 
 # Authors:
 # Giulio Turrisi
@@ -50,44 +53,57 @@ class GetUpPolicyWrapper:
 
         self.RL_FREQ = 1./(config.training_env["sim"]["dt"]*config.training_env["decimation"])  # Hz, frequency of the RL controller
 
+        # Observation terms of the policy (observations.policy of the env cfg)
+        policy_obs_cfg = config.training_env["observations"]["policy"]
+
 
         # RL controller initialization -------------------------------------------------------------
-        self.action_scale = config.training_env["action_scale"]
+        actions_cfg = config.training_env["actions"]["joint_pos"]
+        self.action_scale = actions_cfg["scale"]
         self.past_rl_actions = np.zeros(12)
+        # The policy joint order is hips, thighs, calves (each FL, FR, RL, RR): see the reordering at the end of
+        # compute_control
+        policy_joint_names = [f"{leg}_{joint}_joint" for joint in ("hip", "thigh", "calf") for leg in ("FL", "FR", "RL", "RR")]
+        assert list(actions_cfg["joint_names"]) == policy_joint_names, "Unexpected joint order of the policy"
 
         keyframe_id = mujoco.mj_name2id(mjModel, mujoco.mjtObj.mjOBJ_KEY, "home")
         standUp_qpos = mjModel.key_qpos[keyframe_id]
         self.default_joint_pos_leg = standUp_qpos[7:19]
 
         # Observation space initialization -------------------------------------------------------
-        self.observation_space = config.training_env["single_observation_space"]
+        self.desired_clip_actions = actions_cfg["raw_action_clip"]
 
-        self.step_freq = 1.4
-        self.duty_factor = 0.65
-        self.phase_offset = np.array([0.0, 0.5, 0.5, 0.0])
-        self.phase_signal = self.phase_offset
+        # The filter blends the new action with the previous one (not with its own output), see the action term
+        self.use_filter_actions = actions_cfg["filter_alpha"] is not None
+        self.action_filter_alpha = actions_cfg["filter_alpha"]
 
-        self.desired_clip_actions = config.training_env["desired_clip_actions"]
+        # Single observation (one step), in the order of the terms of the policy: name and size of each term
+        self.observation_terms = [
+            ("base_ang_vel", 3),
+            ("projected_gravity", 3),
+            ("joint_pos", 12),
+            ("joint_vel", 12),
+            ("actions", 12),
+        ]
+        # Check that the policy has these terms, in this order, then optionally rma
+        policy_terms = [name for name, term in policy_obs_cfg.items() if isinstance(term, dict) and "func" in term]
+        supported_terms = [name for name, _ in self.observation_terms] + ["rma"]
+        assert policy_terms == [name for name in supported_terms if name in policy_terms] and all(
+            name in policy_terms for name, _ in self.observation_terms
+        ), f"Policy terms {policy_terms} not supported by the deploy"
 
-        self.use_filter_actions = config.training_env["use_filter_actions"]
+        # Each term has its own history (same length for all the terms)
+        self.history_length = int(policy_obs_cfg["joint_pos"].get("history_length", 0))
+        self.use_observation_history = self.history_length > 0
+        assert all(int(policy_obs_cfg[name].get("history_length", 0)) == self.history_length for name, _ in self.observation_terms)
+        self._observation_history = None  # filled with the first observation, as in training
 
-
-        self.use_observation_history = config.training_env["use_observation_history"]
-        self.history_length = config.training_env["history_length"]
-        if(self.use_observation_history):
-            self.observation_space = self.observation_space * self.history_length
-        single_observation_space = int(self.observation_space/self.history_length)
-        self._observation_history = np.zeros((self.history_length, single_observation_space), dtype=np.float32)
-
-        try:
-            self.use_vision = config.training_env["use_vision"]
-        except:
-            self.use_vision = False
-
-        # RMA
-        if(config.training_env["use_rma"] == True):
-            self._rma_network = load_supervised_network(config.rma_network_path)
-            self._observation_history_rma = np.zeros((self.history_length, single_observation_space), dtype=np.float32)
+        # RMA (estimate of the actuator gains)
+        self.use_rma = policy_obs_cfg.get("rma") is not None
+        if(self.use_rma):
+            self._rma_network = load_supervised_network(config.rma_network)
+            self.rma_history_length = int(policy_obs_cfg["rma"]["params"].get("history_length", 5))
+            self._observation_history_rma = None
 
 
         # Desired joint vector
@@ -155,15 +171,33 @@ class GetUpPolicyWrapper:
 
 
 
+        if(self.use_rma):
+            # history zero at the start, as in training; the bottom element is the newest observation!!
+            if(self._observation_history_rma is None):
+                self._observation_history_rma = np.zeros((self.rma_history_length, obs.shape[0]), dtype=np.float32)
+            past_rma = self._observation_history_rma[1:,:]
+            self._observation_history_rma = np.vstack((past_rma, copy.deepcopy(obs)))
+            obs_rma = self._rma_network(self._observation_history_rma.flatten())
+
+
         if(self.use_observation_history):
-            #the bottom element is the newest observation!!
+            # filled with the first observation at the start, as in training; the bottom element is the newest observation!!
+            if(self._observation_history is None):
+                self._observation_history = np.tile(obs, (self.history_length, 1)).astype(np.float32)
             past = self._observation_history[1:,:]
             self._observation_history = np.vstack((past, copy.deepcopy(obs)))
-            obs = self._observation_history.flatten()
+            # Each term with its own history (oldest first), one term after the other, as the observation manager
+            obs_terms = []
+            start = 0
+            for _, size in self.observation_terms:
+                obs_terms.append(self._observation_history[:, start:start+size].flatten())
+                start += size
+            obs = np.concatenate(obs_terms, axis=0)
 
-        
+        if(self.use_rma):
+            obs = np.concatenate((obs, obs_rma), axis=0)
 
-            
+
         # RL Prediction
         obs = obs.reshape(1, -1)
         obs = obs.astype(np.float32)
@@ -173,7 +207,7 @@ class GetUpPolicyWrapper:
 
         # Action Filtering
         if(self.use_filter_actions):
-            alpha = 0.8
+            alpha = self.action_filter_alpha
             past_rl_actions_temp = self.past_rl_actions.copy()
             self.past_rl_actions = rl_action_temp.copy()
             rl_action_temp = alpha * rl_action_temp + (1-alpha) * past_rl_actions_temp
