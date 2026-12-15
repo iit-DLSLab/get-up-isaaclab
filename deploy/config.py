@@ -9,11 +9,11 @@ scene = 'scene_random_boxes'  # scene_flat, scene_random_boxes
 
 # ----------------------------------------------------------------------------------------------------------------
 if(robot == "go2"):
-    Kp_walking = 20.0
-    Kd_walking = 2.0 #1.5
+    Kp_walking = 25.0
+    Kd_walking = 1.5
 
     Kp_stand_up_and_down = 25.
-    Kd_stand_up_and_down = 2.
+    Kd_stand_up_and_down = 1.5
 
     policy_folder_path = dir_path + "/../logs/rsl_rl/<experiment_name>/<run>"  # TODO: a manager-based training run
 
